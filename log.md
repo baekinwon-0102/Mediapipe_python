@@ -27,8 +27,10 @@ MediaPipe를 사용해 웹캠 영상에서 손 랜드마크를 실시간으로 �
 
 - OpenCV로 웹캠을 사용한다.
 - MediaPipe Hand Landmarker를 `LIVE_STREAM` 모드로 사용한다.
+- 팔꿈치 좌표를 얻기 위해 MediaPipe Pose Landmarker를 함께 `LIVE_STREAM` 모드로 사용한다.
 - 최대 두 손까지 인식한다.
 - 카메라 프레임 위에 손 랜드마크 점, 연결선, 랜드마크 번호, 픽셀 좌표를 그린다.
+- 카메라 프레임 위에 Pose Landmarker의 어깨, 팔꿈치, 손목 좌표와 팔 연결선을 함께 그린다.
 - 좌우 반전된 카메라 화면 기준에 맞게 Left/Right 손 라벨을 보정해서 표시한다.
 - OpenCV 창 오른쪽 위에 작은 키 안내 문구를 표시한다.
   - `ESC: 종료`
@@ -54,6 +56,7 @@ MediaPipe를 사용해 웹캠 영상에서 손 랜드마크를 실시간으로 �
   - `mac\build_mac.command`: macOS에서 PyInstaller 실행 파일을 만드는 스크립트
   - `mac\README_mac.md`: macOS 실행 안내 문서
 - `hand_landmarker.task`: MediaPipe 손 랜드마크 모델 파일
+- `pose_landmarker_lite.task`: MediaPipe 포즈 랜드마크 모델 파일. 현재 Windows 코드에서 어깨, 팔꿈치, 손목 좌표를 얻는 데 사용한다.
 - `mediapipe_test.spec`: PyInstaller 빌드 중 생성되는 설정 파일
 - `dist\mediapipe_test.exe`: 현재 실행 파일 빌드 결과물
 - `build\`: PyInstaller 임시 빌드 폴더
@@ -61,37 +64,38 @@ MediaPipe를 사용해 웹캠 영상에서 손 랜드마크를 실시간으로 �
 현재 알려진 실행 파일:
 
 - 경로: `C:\Users\lbrlu\OneDrive\바탕 화면\mediapipe\dist\mediapipe_test.exe`
-- 마지막 빌드일: 2026-05-18 세션 중
-- 대략적인 크기: 193 MB
+- 마지막 빌드일: 2026-05-26 세션 중
+- 대략적인 크기: 198 MB
 
 ## 전체 프로그램 흐름
 
 1. Python 파일 또는 `.exe` 실행 파일로 프로그램을 시작한다.
-2. `hand_landmarker.task` 모델 파일을 불러온다.
+2. `hand_landmarker.task`와 `pose_landmarker_lite.task` 모델 파일을 불러온다.
 3. 웹캠 인덱스 `0`을 연다.
 4. 카메라 프레임을 계속 읽는다.
 5. 사용자가 거울처럼 볼 수 있도록 각 프레임을 좌우 반전한다.
 6. OpenCV의 BGR 색상 순서를 MediaPipe가 사용하는 RGB 색상 순서로 변환한다.
 7. `detect_async()`로 현재 프레임을 MediaPipe에 전달한다.
-8. MediaPipe 콜백에서 최신 인식 결과를 `latest_result`에 저장한다.
+8. MediaPipe 콜백에서 최신 손 인식 결과를 `latest_hand_result`, 최신 포즈 인식 결과를 `latest_pose_result`에 저장한다.
 9. 동시에 접근해도 데이터가 꼬이지 않도록 `threading.Lock`을 사용한다.
-10. 손 랜드마크 점, 연결선, 좌표, 보정된 Left/Right 라벨을 화면에 그린다.
+10. 손 랜드마크 점, 연결선, 좌표, 보정된 Left/Right 라벨과 어깨, 팔꿈치, 손목 포즈 좌표를 화면에 그린다.
 11. PIL을 사용해 오른쪽 위 키 안내 문구를 그린다.
 12. `cv2.imshow()`로 완성된 프레임을 보여준다.
 13. ESC 키가 눌리면 프로그램을 종료한다.
 14. Enter 키가 눌리면 아래 작업을 수행한다.
     - 현재 손 랜드마크 결과를 DataFrame으로 변환한다.
     - JSON 파일명을 입력받는다.
-    - 좌표 데이터를 JSON 파일로 저장한다.
+    - 손 좌표와 포즈 팔 좌표를 하나의 DataFrame으로 합친 뒤 JSON 파일로 저장한다.
 
 ## 중요한 구현 메모
 
 - `resource_path()`는 일반 Python 실행과 PyInstaller 단일 실행 파일 실행을 모두 지원한다.
+- 모델 파일은 한글 경로에서 MediaPipe가 직접 열지 못할 수 있으므로, `model_base_options()`에서 Python으로 모델 파일을 읽어 `model_asset_buffer`로 전달한다.
 - `MPLBACKEND`는 `Agg`로 설정한다. MediaPipe가 내부적으로 matplotlib을 import하고, 현재 Python 환경의 tkinter가 깨져 있기 때문이다.
 - `mirror_handedness()`는 `Left`와 `Right`를 서로 바꾼다. 카메라 프레임을 좌우 반전해서 보여주기 때문에 화면 기준의 손 방향을 맞추기 위한 처리다.
 - `draw_key_guide()`는 `cv2.putText()` 대신 PIL을 사용한다. OpenCV 기본 글자 출력은 한글을 제대로 렌더링하지 못하기 때문이다.
 - `ask_json_file_name()`은 tkinter 대신 PowerShell과 `Microsoft.VisualBasic.Interaction.InputBox`를 사용한다. 현재 Python 설치의 tkinter가 정상 동작하지 않기 때문이다.
-- 실행 파일 빌드에는 반드시 `mediapipe.tasks.c`를 포함해야 한다. 포함하지 않으면 아래 오류가 발생할 수 있다.
+- 실행 파일 빌드에는 반드시 `hand_landmarker.task`, `pose_landmarker_lite.task`, `mediapipe.tasks.c`를 포함해야 한다. 포함하지 않으면 아래 오류가 발생할 수 있다.
   `ModuleNotFoundError: No module named 'mediapipe.tasks.c'`
 - Windows에서는 macOS용 바이너리(`dist/mediapipe_mac`)를 직접 만들 수 없다. macOS 실행 파일은 Mac에서 `mac/build_mac.command`를 실행해 생성한다.
 - macOS용 `mediapipe_mac.py`는 Windows 전용 PowerShell 입력창 대신 AppleScript `osascript` 입력창을 사용한다.
@@ -105,7 +109,7 @@ MediaPipe를 사용해 웹캠 영상에서 손 랜드마크를 실시간으로 �
 `C:\Users\lbrlu\OneDrive\바탕 화면\mediapipe`
 
 ```powershell
-python -m PyInstaller --onefile --clean --noconfirm --name mediapipe_test --add-data "hand_landmarker.task;." --collect-data mediapipe.tasks.c --collect-binaries mediapipe.tasks.c --hidden-import mediapipe.tasks.c --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module tensorflow .\mediapipe_test.py
+python -m PyInstaller --onefile --clean --noconfirm --name mediapipe_test --add-data "hand_landmarker.task;." --add-data "pose_landmarker_lite.task;." --collect-data mediapipe.tasks.c --collect-binaries mediapipe.tasks.c --hidden-import mediapipe.tasks.c --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module tensorflow .\mediapipe_test.py
 ```
 
 빌드가 끝나면 실행 파일은 아래 위치에 생성된다.
@@ -191,6 +195,34 @@ if ($p.HasExited) { "exited:$($p.ExitCode)" } else { Stop-Process -Id $p.Id -For
 - 실행 파일 크기가 큰 문제가 되면 pandas를 제거하고 순수 Python JSON 저장 방식으로 바꿀지 검토한다.
 
 ## 세션 기록
+
+### 2026-05-26
+
+- 사용자가 현재 Python 코드를 Windows 실행 파일로 다시 빌드해달라고 요청했다.
+- `log.md`의 최신 빌드 명령어에 따라 `hand_landmarker.task`와 `pose_landmarker_lite.task`를 모두 포함해 PyInstaller `--onefile` 빌드를 실행했다.
+- 새 실행 파일이 `dist\mediapipe_test.exe`에 생성되었다.
+  - 크기: 약 198 MB
+  - 생성 시각: 2026-05-26 세션 중
+- `dist\mediapipe_test.exe`를 10초간 실행했을 때 즉시 크래시 없이 시작됨을 확인했다.
+
+- 사용자가 주요 코드 중 주석이 부족한 부분에 주석 추가를 요청했다.
+- `mediapipe_test.py`의 Pose Landmarker 관련 상수, 모델 바이트 로딩, 포즈 결과 콜백, 포즈 팔 좌표 그리기, 손/포즈 DataFrame 병합 부분에 한국어 주석을 추가했다.
+- `python -m py_compile .\mediapipe_test.py` 문법 검사를 통과했다.
+
+- 사용자가 손 랜드마크 구조를 유지하면서 팔꿈치 좌표까지 얻는 1번 방식, 즉 Hand Landmarker 유지 + Pose Landmarker 추가를 요청했다.
+- `mediapipe_test.py`에 Pose Landmarker를 추가했다.
+  - `pose_landmarker_lite.task` 모델을 추가로 사용한다.
+  - 손 결과는 `latest_hand_result`, 포즈 결과는 `latest_pose_result`에 따로 저장한다.
+  - 화면에는 기존 손 랜드마크를 유지하면서 포즈의 어깨, 팔꿈치, 손목 랜드마크와 팔 연결선을 추가로 표시한다.
+  - Enter 저장 시 JSON에는 `source` 컬럼으로 `hand`와 `pose`를 구분하고, pose 행에는 `left_elbow`, `right_elbow` 등 `landmark_name`을 함께 저장한다.
+- 한글이 포함된 프로젝트 경로에서 MediaPipe가 모델 파일을 직접 열지 못하는 문제가 재현되어, 모델 경로 대신 `model_asset_buffer`로 모델 바이트를 전달하도록 수정했다.
+- `pose_landmarker_lite.task`를 프로젝트 루트에 다운로드했다.
+- `mediapipe_test.spec`의 `datas`에 `pose_landmarker_lite.task`를 추가했다.
+- 검증 결과:
+  - `python -m py_compile .\mediapipe_test.py` 통과.
+  - Hand/Pose Landmarker 모델 초기화 테스트 통과.
+  - `python .\mediapipe_test.py`를 10초간 실행했을 때 즉시 크래시 없이 시작됨을 확인했다.
+- 이번 요청에서는 실행 파일 재빌드를 명시적으로 요청하지 않았으므로 `dist\mediapipe_test.exe`는 다시 빌드하지 않았다.
 
 ### 2026-05-18
 

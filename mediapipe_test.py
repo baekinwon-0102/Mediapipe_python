@@ -26,12 +26,24 @@ def resource_path(relative_path: str) -> str:
     return str(Path(__file__).resolve().parent / relative_path)
 
 
-MODEL_PATH = resource_path("hand_landmarker.task")
+def model_base_options(model_path: str):
+    # 한글이 포함된 경로에서는 MediaPipe가 모델 파일을 직접 열지 못하는 경우가 있어,
+    # Python으로 모델 파일을 읽은 뒤 바이트 데이터로 MediaPipe에 전달한다.
+    return BaseOptions(model_asset_buffer=Path(model_path).read_bytes())
 
+
+# 손 모델은 손가락 21개 점을, 포즈 모델은 팔꿈치 같은 몸 관절 점을 얻기 위해 함께 사용한다.
+HAND_MODEL_PATH = resource_path("hand_landmarker.task")
+POSE_MODEL_PATH = resource_path("pose_landmarker_lite.task")
+
+# MediaPipe Tasks API에서 자주 쓰는 클래스를 짧은 이름으로 빼두어 아래 코드가 길어지지 않게 한다.
 BaseOptions = mp.tasks.BaseOptions
 HandLandmarker = mp.tasks.vision.HandLandmarker
 HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
 HandLandmarkerResult = mp.tasks.vision.HandLandmarkerResult
+PoseLandmarker = mp.tasks.vision.PoseLandmarker
+PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
+PoseLandmarkerResult = mp.tasks.vision.PoseLandmarkerResult
 VisionRunningMode = mp.tasks.vision.RunningMode
 
 # MediaPipe 손 랜드마크 21개 점을 선으로 이어 그리기 위한 연결 정보이다.
@@ -59,19 +71,50 @@ HAND_CONNECTIONS = [
     (0, 17),
 ]
 
-latest_result = None
+POSE_ARM_CONNECTIONS = [
+    (11, 13),
+    (13, 15),
+    (12, 14),
+    (14, 16),
+]
+
+# Pose Landmarker는 전신 33개 점을 반환하지만, 현재 프로그램에서는 팔 좌표만 필요하므로
+# 어깨, 팔꿈치, 손목에 해당하는 6개 랜드마크만 골라서 화면 표시와 JSON 저장에 사용한다.
+POSE_LANDMARK_NAMES = {
+    11: "left_shoulder",
+    12: "right_shoulder",
+    13: "left_elbow",
+    14: "right_elbow",
+    15: "left_wrist",
+    16: "right_wrist",
+}
+
+latest_hand_result = None
+latest_pose_result = None
+
+# Hand와 Pose 콜백이 메인 루프와 동시에 결과를 읽고 쓰므로, 최신 결과 접근은 lock으로 보호한다.
 result_lock = threading.Lock()
 
 
-def save_result(
+def save_hand_result(
     result: HandLandmarkerResult, output_image: mp.Image, timestamp_ms: int
 ) -> None:
     # LIVE_STREAM 모드에서 MediaPipe가 비동기로 반환한 최신 결과를 저장한다.
-    global latest_result
+    global latest_hand_result
 
     # 콜백 함수와 메인 반복문이 동시에 접근하므로 lock으로 안전하게 보호한다.
     with result_lock:
-        latest_result = result
+        latest_hand_result = result
+
+
+def save_pose_result(
+    result: PoseLandmarkerResult, output_image: mp.Image, timestamp_ms: int
+) -> None:
+    # LIVE_STREAM 모드에서 Pose Landmarker가 비동기로 반환한 최신 포즈 결과를 저장한다.
+    global latest_pose_result
+
+    with result_lock:
+        latest_pose_result = result
 
 
 def mirror_handedness(handedness_name: str | None) -> str | None:
@@ -131,6 +174,46 @@ def draw_hand_landmarks(frame, result: HandLandmarkerResult) -> None:
                 0.7,
                 (0, 255, 255),
                 2,
+                cv2.LINE_AA,
+            )
+
+
+def draw_pose_arm_landmarks(frame, result: PoseLandmarkerResult) -> None:
+    # Pose 결과가 아직 없거나 사람을 찾지 못한 프레임이면 그릴 내용이 없다.
+    if not result or not result.pose_landmarks:
+        return
+
+    height, width, _ = frame.shape
+
+    for pose_landmarks in result.pose_landmarks:
+        points = {}
+
+        # 정규화 좌표(0~1)를 OpenCV 화면에 그릴 수 있는 픽셀 좌표로 바꾼다.
+        for landmark_id in POSE_LANDMARK_NAMES:
+            if landmark_id >= len(pose_landmarks):
+                continue
+            landmark = pose_landmarks[landmark_id]
+            x = int(landmark.x * width)
+            y = int(landmark.y * height)
+            points[landmark_id] = (x, y)
+
+        # 어깨-팔꿈치-손목 순서로 선을 이어 팔의 방향을 보기 쉽게 표시한다.
+        for start_idx, end_idx in POSE_ARM_CONNECTIONS:
+            if start_idx in points and end_idx in points:
+                cv2.line(frame, points[start_idx], points[end_idx], (255, 128, 0), 3)
+
+        # 각 포즈 랜드마크의 번호, 이름, 현재 픽셀 좌표를 화면에 표시한다.
+        for landmark_id, (x, y) in points.items():
+            landmark_name = POSE_LANDMARK_NAMES[landmark_id]
+            cv2.circle(frame, (x, y), 6, (255, 0, 255), -1)
+            cv2.putText(
+                frame,
+                f"{landmark_id}:{landmark_name} ({x},{y})",
+                (x + 8, y - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (255, 255, 255),
+                1,
                 cv2.LINE_AA,
             )
 
@@ -210,6 +293,109 @@ def hand_landmarks_to_dataframe(result: HandLandmarkerResult) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns)
 
 
+def pose_arm_landmarks_to_dataframe(result: PoseLandmarkerResult) -> pd.DataFrame:
+    # Pose 결과 중 어깨, 팔꿈치, 손목 좌표만 JSON 저장용 DataFrame으로 변환한다.
+    columns = [
+        "pose_index",
+        "landmark_id",
+        "landmark_name",
+        "x",
+        "y",
+        "z",
+        "visibility",
+        "presence",
+    ]
+    rows = []
+
+    # 포즈가 감지되지 않은 순간에도 JSON 구조가 깨지지 않도록 빈 DataFrame을 반환한다.
+    if not result or not result.pose_landmarks:
+        return pd.DataFrame(columns=columns)
+
+    for pose_index, pose_landmarks in enumerate(result.pose_landmarks):
+        for landmark_id, landmark_name in POSE_LANDMARK_NAMES.items():
+            if landmark_id >= len(pose_landmarks):
+                continue
+            landmark = pose_landmarks[landmark_id]
+            rows.append(
+                {
+                    "pose_index": pose_index,
+                    "landmark_id": landmark_id,
+                    "landmark_name": landmark_name,
+                    "x": landmark.x,
+                    "y": landmark.y,
+                    "z": landmark.z,
+                    # visibility는 화면에서 얼마나 잘 보이는지, presence는 해당 점이 존재한다고 보는 신뢰도다.
+                    "visibility": getattr(landmark, "visibility", None),
+                    "presence": getattr(landmark, "presence", None),
+                }
+            )
+
+    return pd.DataFrame(rows, columns=columns)
+
+
+def landmarks_to_dataframe(
+    hand_result: HandLandmarkerResult, pose_result: PoseLandmarkerResult
+) -> pd.DataFrame:
+    # 손 좌표와 포즈 팔 좌표를 하나의 JSON으로 저장하기 위해 공통 컬럼 구조로 합친다.
+    columns = [
+        "source",
+        "hand_index",
+        "pose_index",
+        "handedness",
+        "score",
+        "landmark_id",
+        "landmark_name",
+        "x",
+        "y",
+        "z",
+        "visibility",
+        "presence",
+    ]
+    rows = []
+
+    # 손 랜드마크 행에는 손 전용 값만 채우고, 포즈 전용 컬럼은 None으로 비워둔다.
+    hand_df = hand_landmarks_to_dataframe(hand_result)
+    for row in hand_df.to_dict("records"):
+        rows.append(
+            {
+                "source": "hand",
+                "hand_index": row["hand_index"],
+                "pose_index": None,
+                "handedness": row["handedness"],
+                "score": row["score"],
+                "landmark_id": row["landmark_id"],
+                "landmark_name": None,
+                "x": row["x"],
+                "y": row["y"],
+                "z": row["z"],
+                "visibility": None,
+                "presence": None,
+            }
+        )
+
+    # 포즈 랜드마크 행에는 포즈 전용 값만 채우고, 손 전용 컬럼은 None으로 비워둔다.
+    pose_df = pose_arm_landmarks_to_dataframe(pose_result)
+    for row in pose_df.to_dict("records"):
+        rows.append(
+            {
+                "source": "pose",
+                "hand_index": None,
+                "pose_index": row["pose_index"],
+                "handedness": None,
+                "score": None,
+                "landmark_id": row["landmark_id"],
+                "landmark_name": row["landmark_name"],
+                "x": row["x"],
+                "y": row["y"],
+                "z": row["z"],
+                "visibility": row["visibility"],
+                "presence": row["presence"],
+            }
+        )
+
+    return pd.DataFrame(rows, columns=columns)
+
+
 def ask_json_file_name() -> str:
     # Windows 입력창으로 JSON 파일명을 입력받는다.
     command = [
@@ -261,18 +447,28 @@ def save_dataframe_to_json_with_name_input(df: pd.DataFrame) -> None:
 
 def main() -> None:
     # 손 인식 모델 파일이 없으면 실행 초기에 바로 알려준다.
-    if not Path(MODEL_PATH).exists():
-        raise FileNotFoundError(f"모델 파일을 찾을 수 없습니다: {MODEL_PATH}")
+    if not Path(HAND_MODEL_PATH).exists():
+        raise FileNotFoundError(f"모델 파일을 찾을 수 없습니다: {HAND_MODEL_PATH}")
+    if not Path(POSE_MODEL_PATH).exists():
+        raise FileNotFoundError(f"모델 파일을 찾을 수 없습니다: {POSE_MODEL_PATH}")
 
     # LIVE_STREAM 모드는 카메라처럼 계속 들어오는 프레임을 비동기로 처리할 때 사용한다.
-    options = HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=MODEL_PATH),
+    hand_options = HandLandmarkerOptions(
+        base_options=model_base_options(HAND_MODEL_PATH),
         running_mode=VisionRunningMode.LIVE_STREAM,
         num_hands=2,
-        result_callback=save_result,
+        result_callback=save_hand_result,
+    )
+    pose_options = PoseLandmarkerOptions(
+        base_options=model_base_options(POSE_MODEL_PATH),
+        running_mode=VisionRunningMode.LIVE_STREAM,
+        num_poses=1,
+        result_callback=save_pose_result,
     )
 
-    with HandLandmarker.create_from_options(options) as landmarker:
+    with HandLandmarker.create_from_options(hand_options) as hand_landmarker, PoseLandmarker.create_from_options(
+        pose_options
+    ) as pose_landmarker:
         # 0번 카메라를 열고, MediaPipe에 넘길 타임스탬프 기준 시간을 저장한다.
         cap = cv2.VideoCapture(0)
 
@@ -295,14 +491,17 @@ def main() -> None:
             timestamp_ms = int((time.time() - start_time) * 1000)
 
             # 현재 프레임을 비동기로 분석 요청한다. 결과는 save_result 콜백으로 들어온다.
-            landmarker.detect_async(mp_image, timestamp_ms)
+            hand_landmarker.detect_async(mp_image, timestamp_ms)
+            pose_landmarker.detect_async(mp_image, timestamp_ms)
 
             # 가장 최근에 도착한 분석 결과를 안전하게 가져온다.
             with result_lock:
-                result = latest_result
+                hand_result = latest_hand_result
+                pose_result = latest_pose_result
 
             # 화면에 손 랜드마크와 키 안내를 그린 뒤 창에 표시한다.
-            draw_hand_landmarks(frame, result)
+            draw_pose_arm_landmarks(frame, pose_result)
+            draw_hand_landmarks(frame, hand_result)
             draw_key_guide(frame)
             cv2.imshow("Hand Landmarker", frame)
 
@@ -311,7 +510,7 @@ def main() -> None:
                 break
             if key == 13:
                 # ENTER를 누르면 현재 손 좌표를 DataFrame으로 바꾼 뒤 JSON으로 저장한다.
-                df = hand_landmarks_to_dataframe(result)
+                df = landmarks_to_dataframe(hand_result, pose_result)
                 save_dataframe_to_json_with_name_input(df)
 
         # 카메라와 OpenCV 창을 정리한다.
